@@ -1,15 +1,57 @@
 # arcloom-mcp
 
-`stdio_tools_plugin` 将指定的 MCP stdio 工具注册到 ArcLoom。使用协议 `2025-11-25`，支持平面参数、分页发现和结构化响应。协议错误映射为 `mcp_request_failed`，远端工具失败映射为 `mcp_tool_error`。装配失败和运行结束时关闭连接。示例和测试使用真实子进程。
+将本地 MCP stdio 服务发现的工具转换成 ArcLoom 工具，管理连接和错误转换。
 
-## 安装和验证
+**Python 3.10+** · [版本 0.1.0](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
 
-Python 3.10+。在当前仓库根目录运行。下列命令假设依赖仓库已按原名检出到同级目录。
+## 安装
+
+在 [ArcLoomHQ](https://github.com/ArcLoomHQ) 下检出以下依赖仓库，与本仓库放在同一级目录。安装命令包含下方示例和测试所需的本地组件。
+
+[arcloom](https://github.com/ArcLoomHQ/arcloom)、[arcloom-single-tool](https://github.com/ArcLoomHQ/arcloom-single-tool)、[arcloom-documents](https://github.com/ArcLoomHQ/arcloom-documents)、[arcloom-jsonl](https://github.com/ArcLoomHQ/arcloom-jsonl)、[arcloom-shipping](https://github.com/ArcLoomHQ/arcloom-shipping)
+
+激活虚拟环境，在本仓库根目录执行。
 
 ```shell
-python -m pip install ../arcloom ../arcloom-documents ../arcloom-jsonl ../arcloom-shipping ../arcloom-single-tool ".[test]"
-python -m unittest discover -s examples -v
+python -m pip install ../arcloom ../arcloom-single-tool ../arcloom-documents ../arcloom-jsonl ../arcloom-shipping ".[test]"
+```
+
+## 快速开始
+
+先检查一份平面参数说明。真实服务进程的验证见下文。将以下代码保存到临时目录下的 `demo.py`，用当前环境执行 `python demo.py`。
+
+```python
+from arcloom_mcp import translate_spec
+
+schema = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+spec = translate_spec("lookup", "Search", schema)
+print(spec.name, spec.arguments[0].name, spec.arguments[0].required)
+```
+
+预期输出
+
+```text
+lookup query True
+```
+
+## 使用说明
+
+`stdio_tools_plugin` 将指定的 MCP stdio 工具注册到 ArcLoom。使用协议 `2025-11-25`，支持平面参数、分页发现和结构化响应。协议错误映射为 `mcp_request_failed`，远端工具失败映射为 `mcp_tool_error`。装配失败和运行结束时关闭连接。示例和测试使用真实子进程。
+
+```shell
 python examples/demo.py
 ```
 
-[ArcLoom 核心](https://github.com/ArcLoomHQ/arcloom)
+## 测试与验证
+
+在仓库根目录运行[测试用例](examples/)。
+
+```shell
+python -m unittest discover -s examples -v
+```
+
+测试启动本地 stdio 子进程，请保持当前 Python 环境能够导入 MCP SDK。提交问题时请附上 Python 版本、最小输入和预期结果，并删去本地凭据与用户数据。
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE)，SPDX 标识为 `Apache-2.0`。
