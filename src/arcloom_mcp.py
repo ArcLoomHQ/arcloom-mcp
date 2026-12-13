@@ -1,0 +1,110 @@
+"""Expose selected stdio MCP tools through the synchronous Chapter 01 harness."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, asynccontextmanager
+from datetime import timedelta
+from functools import partial
+from typing import Mapping, Sequence
+
+from anyio.from_thread import BlockingPortal, start_blocking_portal
+from mcp import ClientSession, StdioServerParameters, types
+from mcp.client.stdio import stdio_client
+
+from arcloom.contracts import Argument, Tool, ToolFailure, ToolInvocation, ToolSpec
+from arcloom.plugins import Plugin, PluginContext
+
+
+PROTOCOL_VERSION = "2025-11-25"
+PRIMITIVES = {"string": str, "integer": int, "boolean": bool}
+
+
+def translate_spec(name: str, description: str, schema: dict) -> ToolSpec:
+    """Accept exactly the flat inputs representable by the lesson's ToolSpec."""
+    if schema.get("type") != "object" or schema.keys() - {
+        "type", "properties", "required", "additionalProperties", "title", "description",
+    }:
+        raise ValueError(f"Unsupported MCP object schema for {name}")
+    if schema.get("additionalProperties", False) is not False:
+        raise ValueError(f"Open argument dictionaries are unsupported for {name}")
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if not isinstance(properties, dict) or not isinstance(required, list) or set(required) - properties.keys():
+        raise ValueError(f"Invalid MCP parameters for {name}")
+    arguments = []
+    for field, spec in properties.items():
+        if not isinstance(spec, dict) or spec.keys() - {"type", "title", "description"}:
+            raise ValueError(f"Unsupported MCP parameter schema for {name}.{field}")
+        kind = spec.get("type")
+        if not isinstance(kind, str) or kind not in PRIMITIVES:
+            raise ValueError(f"Unsupported MCP parameter type for {name}.{field}")
+        arguments.append(Argument(field, PRIMITIVES[kind], spec.get("description", ""), field in required))
+    return ToolSpec(name, description, tuple(arguments))
+
+
+@asynccontextmanager
+async def open_session(parameters: StdioServerParameters, timeout: float):
+    async with stdio_client(parameters) as (reader, writer):
+        async with ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=timeout)) as session:
+            yield session
+
+
+def invoke_remote(
+    portal: BlockingPortal, session: ClientSession, remote_name: str,
+    arguments: Mapping[str, object], invocation: ToolInvocation,
+) -> Mapping[str, object]:
+    try:
+        result = portal.call(session.call_tool, remote_name, dict(arguments))
+    except Exception as error:
+        raise ToolFailure("mcp_request_failed") from error
+    if result.isError:
+        raise ToolFailure("mcp_tool_error")
+    if result.structuredContent is not None:
+        return result.structuredContent
+    if any(item.type != "text" for item in result.content):
+        raise ToolFailure("mcp_unsupported_content")
+    return {"content": [item.text for item in result.content]}
+
+
+def stdio_tools_plugin(
+    name: str, command: str, args: Sequence[str], tools: Mapping[str, str], *,
+    env: Mapping[str, str] | None = None, timeout: float = 10,
+) -> Plugin:
+    """Map remote tool names to local aliases and own one connection per run."""
+    aliases = dict(tools)
+    if timeout <= 0 or not aliases or len(set(aliases.values())) != len(aliases):
+        raise ValueError("Specify a positive timeout and a nonempty mapping of distinct tool aliases.")
+    parameters = StdioServerParameters(command=command, args=list(args), env=dict(env) if env else None)
+
+    def setup(ctx: PluginContext) -> None:
+        resources = ExitStack()
+        ctx.on_close(resources.close)
+        portal = resources.enter_context(start_blocking_portal())
+        # The SDK enters and exits its AnyIO task groups in the same async task.
+        session = resources.enter_context(portal.wrap_async_context_manager(open_session(parameters, timeout)))
+        server = portal.call(session.initialize)
+        if server.protocolVersion != PROTOCOL_VERSION or server.capabilities.tools is None:
+            raise ValueError(f"{name} requires MCP {PROTOCOL_VERSION} with Tools support")
+        version = f"{server.serverInfo.name}@{server.serverInfo.version}/mcp-{server.protocolVersion}"
+        remaining = set(aliases)
+        cursor = None
+        seen_cursors = set()
+        while remaining:
+            params = types.PaginatedRequestParams(cursor=cursor) if cursor else None
+            page = portal.call(partial(session.list_tools, params=params))
+            for remote in page.tools:
+                if remote.name in remaining:
+                    spec = translate_spec(aliases[remote.name], remote.description or "", remote.inputSchema)
+                    execute = partial(invoke_remote, portal, session, remote.name)
+                    ctx.add_tool(Tool(spec, f"{version}/{remote.name}", execute))
+                    remaining.remove(remote.name)
+            cursor = page.nextCursor
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                raise ValueError(f"{name} repeated a tool-list cursor")
+            seen_cursors.add(cursor)
+        if remaining:
+            raise ValueError(f"{name} did not expose requested tools: {sorted(remaining)}")
+
+    return Plugin(name=name, version="1.0.0", setup=setup)
