@@ -2,7 +2,7 @@
 
 将本地 MCP stdio 服务发现的工具转换成 ArcLoom 工具，管理连接和错误转换。
 
-**Python 3.10+** · [版本 0.1.3](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
+**Python 3.10+** · [版本 0.1.4](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -53,6 +53,10 @@ headers 可传无参函数，在每次新会话开始时取用有效凭据。请
 ```shell
 python examples/demo.py
 ```
+
+### 目录版本
+
+两个连接器均可传入 `on_catalog=records.append`。成功发现后回调接收协议版本、服务标识、实际选用的工具与契约指纹。审核过清单后把 `records[0]["sha256"]` 作为 `expected_catalog` 固定到下一次配置。声明变化会在运行模型和工具前中止，更新时先结束旧会话再建新会话。原始凭据不会进入清单。该指纹只能核对公开声明，无法证明远程实现没有变化。分页最多读取 256 页。
 
 ## 测试与验证
 

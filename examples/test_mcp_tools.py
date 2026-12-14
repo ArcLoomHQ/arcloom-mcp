@@ -38,6 +38,27 @@ class MCPToolsTests(unittest.TestCase):
         self.assertIn("track_order", tools)
         self.assertIn("mcp-2025-11-25/search_policy", tools["search_documents"])
 
+    def test_pin_snapshot_and_reject_drift_or_alias_collision(self):
+        import sys
+        saved = []
+
+        def connector(name, **options):
+            return mcp_stdio.stdio_tools_plugin(name, sys.executable, [str(HERE / "server.py")],
+                                                 {"search_policy": "search_documents"}, **options)
+
+        def run(*plugins):
+            return replace(DOCUMENT_PROFILE, tools=(), plugins=plugins).build().run(Task("id", "returns"))
+
+        self.assertEqual(run(connector("a", on_catalog=saved.append)).status, "completed")
+        prior = saved[0]["sha256"]
+        self.assertEqual(saved[0]["tools"]["search_documents"]["remote"], "search_policy")
+        self.assertEqual(run(connector("a", expected_catalog=prior)).status, "completed")
+        with self.assertRaisesRegex(ValueError, "catalog changed"):
+            run(connector("a", expected_catalog="0" * 64))
+        with self.assertRaisesRegex(ValueError, "Duplicate tool"):
+            run(connector("a"), connector("b"))
+        self.assertEqual(len(saved), 1)
+
     def test_server_execution_error_becomes_a_harness_observation(self):
         profile = replace(DOCUMENT_PROFILE, tools=(), plugins=(document_connector(),))
         result = profile.build().run(Task("blank-query", ""))

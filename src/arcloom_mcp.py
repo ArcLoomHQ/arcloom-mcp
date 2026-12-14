@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextlib import ExitStack, asynccontextmanager
 from datetime import timedelta
 from functools import partial
+from hashlib import sha256
+import json
 from typing import Mapping, Sequence
 
 from anyio.from_thread import BlockingPortal, start_blocking_portal
@@ -72,9 +74,27 @@ def invoke_remote(
     return {"content": [item.text for item in result.content]}
 
 
+def _digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _register_tool(manifest, remote, alias):
+    digest = _digest(remote.model_dump(mode="json", by_alias=True, exclude_none=True))
+    manifest["tools"][alias] = {"remote": remote.name, "digest": digest}
+    return digest
+
+
+def _seal(manifest, expected, observe):
+    digest = _digest(manifest)
+    if expected is not None and digest != expected:
+        raise ValueError("Selected MCP catalog changed")
+    if observe is not None:
+        observe({**manifest, "sha256": digest})
+
+
 def stdio_tools_plugin(
     name: str, command: str, args: Sequence[str], tools: Mapping[str, str], *,
-    env: Mapping[str, str] | None = None, timeout: float = 10,
+    env: Mapping[str, str] | None = None, timeout: float = 10, expected_catalog=None, on_catalog=None,
 ) -> Plugin:
     """Map remote tool names to local aliases and own one connection per run."""
     aliases = dict(tools)
@@ -92,6 +112,7 @@ def stdio_tools_plugin(
         if server.protocolVersion != PROTOCOL_VERSION or server.capabilities.tools is None:
             raise ValueError(f"{name} requires MCP {PROTOCOL_VERSION} with Tools support")
         version = f"{server.serverInfo.name}@{server.serverInfo.version}/mcp-{server.protocolVersion}"
+        manifest = dict(protocol=server.protocolVersion, source=version, tools={})
         remaining = set(aliases)
         cursor = None
         seen_cursors = set()
@@ -102,18 +123,23 @@ def stdio_tools_plugin(
                 if remote.name in remaining:
                     spec = translate_spec(aliases[remote.name], remote.description or "", remote.inputSchema)
                     execute = partial(invoke_remote, portal, session, remote.name)
-                    ctx.add_tool(Tool(spec, f"{version}/{remote.name}", execute))
+                    stamp = _register_tool(manifest, remote, aliases[remote.name])
+                    ctx.add_tool(Tool(spec, f"{version}/{remote.name}/{stamp}", execute))
                     remaining.remove(remote.name)
             cursor = page.nextCursor
             if not cursor:
                 break
+            if len(seen_cursors) >= 255:
+                raise ValueError("MCP discovery page limit")
             if cursor in seen_cursors:
                 raise ValueError(f"{name} repeated a tool-list cursor")
             seen_cursors.add(cursor)
         if remaining:
             raise ValueError(f"{name} did not expose requested tools: {sorted(remaining)}")
 
-    return Plugin(name=name, version="1.0.0", setup=setup)
+        _seal(manifest, expected_catalog, on_catalog)
+
+    return Plugin(name=name, version="1.1.0/" + (expected_catalog or "dynamic"), setup=setup)
 
 
 def _wait(portal, method, *args):
@@ -196,7 +222,8 @@ def rich_tool(remote, alias, execute, version):
                 validate_output=_validator(remote.outputSchema) if remote.outputSchema else None)
 
 
-def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None, timeout=15):
+def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None, timeout=15,
+                expected_catalog=None, on_catalog=None):
     """Bind a trusted endpoint. Resources and prompts are explicit, read-only data tools."""
     from urllib.parse import urlsplit
     from pydantic import AnyUrl
@@ -234,6 +261,8 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
         if server.protocolVersion != PROTOCOL_VERSION:
             raise ValueError("Incompatible MCP version")
         source = f"{server.serverInfo.name}@{server.serverInfo.version}"
+        manifest = dict(protocol=server.protocolVersion, source=source, tools={},
+                        resources=_digest(resources), prompts=_digest(prompts))
         pending = set(tools)
         cursor, seen = None, set()
         while pending:
@@ -241,11 +270,14 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
             for remote in page.tools:
                 if remote.name in pending:
                     execute = partial(invoke_remote, portal, session, remote.name, denied=denied)
-                    ctx.add_tool(rich_tool(remote, tools[remote.name], execute, source + "/" + remote.name))
+                    stamp = _register_tool(manifest, remote, tools[remote.name])
+                    ctx.add_tool(rich_tool(remote, tools[remote.name], execute, source + "/" + remote.name + "/" + stamp))
                     pending.remove(remote.name)
             cursor = page.nextCursor
             if not cursor:
                 break
+            if len(seen) >= 255:
+                raise ValueError("MCP discovery page limit")
             if cursor in seen:
                 raise ValueError("Repeated discovery cursor")
             seen.add(cursor)
@@ -268,7 +300,9 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
             ctx.add_tool(Tool(ToolSpec(alias, "Read selected prompt as data", ()), source,
                               partial(data, session.get_prompt, prompt), effect="read"))
 
-    return Plugin(name, "1.0.0", setup)
+        _seal(manifest, expected_catalog, on_catalog)
+
+    return Plugin(name, "1.1.0/" + (expected_catalog or "dynamic"), setup)
 
 
 class RemoteReference:
