@@ -52,7 +52,7 @@ async def open_session(parameters: StdioServerParameters, timeout: float):
 
 def invoke_remote(
     portal: BlockingPortal, session: ClientSession, remote_name: str,
-    arguments: Mapping[str, object], invocation: ToolInvocation,
+    arguments: Mapping[str, object], invocation: ToolInvocation, *, denied=None,
 ) -> Mapping[str, object]:
     try:
         result = _wait(portal, session.call_tool, remote_name, dict(arguments))
@@ -60,7 +60,9 @@ def invoke_remote(
         from arcloom.control import RunStopped
         if isinstance(error, RunStopped):
             raise
-        raise ToolFailure("mcp_request_failed") from error
+        raise ToolFailure("mcp_unauthorized" if denied is not None and denied.is_set() else "mcp_request_failed") from error
+    if denied is not None and denied.is_set():
+        raise ToolFailure("mcp_unauthorized")
     if result.isError:
         raise ToolFailure("mcp_tool_error")
     if result.structuredContent is not None:
@@ -135,15 +137,30 @@ def _wait(portal, method, *args):
 
 
 @asynccontextmanager
-async def open_http(url, headers, timeout):
+async def open_http(url, headers, timeout, denied):
     import httpx
     from mcp.client.streamable_http import streamable_http_client
 
-    async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=False,
-                                 trust_env=False) as client:
-        async with streamable_http_client(url, http_client=client) as (reader, writer, _):
-            async with ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=timeout)) as session:
-                yield session
+    async def capture(response):
+        if response.status_code in (401, 403):
+            denied.set()
+
+    def reported(error):
+        errors = getattr(error, "exceptions", ())
+        if errors:
+            return all(reported(exc) for exc in errors)
+        return isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403)
+
+    try:
+        async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=False,
+                                     trust_env=False, event_hooks={"response": [capture]}) as client:
+            async with streamable_http_client(url, http_client=client) as (reader, writer, _):
+                async with ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=timeout)) as session:
+                    yield session
+    except Exception as error:
+        # The SDK may surface the same terminal HTTP error again while closing its task group.
+        if not denied.is_set() or not reported(error):
+            raise
 
 
 def _validator(schema):
@@ -183,6 +200,7 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
     """Bind a trusted endpoint. Resources and prompts are explicit, read-only data tools."""
     from urllib.parse import urlsplit
     from pydantic import AnyUrl
+    from concurrent.futures import CancelledError
 
     endpoint = urlsplit(url)
     if (not endpoint.hostname or endpoint.username is not None or endpoint.password is not None
@@ -196,11 +214,22 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
         raise ValueError("Aliases must be unique")
 
     def setup(ctx):
+        from threading import Event
+        denied = Event()
         stack = ExitStack()
-        ctx.on_close(stack.close)
+
+        def close():
+            try:
+                stack.close()
+            except CancelledError:
+                # A terminal auth error can cancel the SDK's own portal before exit.
+                if not denied.is_set():
+                    raise
+
+        ctx.on_close(close)
         portal = stack.enter_context(start_blocking_portal())
         auth = headers() if callable(headers) else headers
-        session = stack.enter_context(portal.wrap_async_context_manager(open_http(url, auth, timeout)))
+        session = stack.enter_context(portal.wrap_async_context_manager(open_http(url, auth, timeout, denied)))
         server = _wait(portal, session.initialize)
         if server.protocolVersion != PROTOCOL_VERSION:
             raise ValueError("Incompatible MCP version")
@@ -211,7 +240,7 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
             page = _wait(portal, session.list_tools, cursor)
             for remote in page.tools:
                 if remote.name in pending:
-                    execute = partial(invoke_remote, portal, session, remote.name)
+                    execute = partial(invoke_remote, portal, session, remote.name, denied=denied)
                     ctx.add_tool(rich_tool(remote, tools[remote.name], execute, source + "/" + remote.name))
                     pending.remove(remote.name)
             cursor = page.nextCursor
@@ -230,7 +259,7 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
             except RunStopped:
                 raise
             except Exception as error:
-                raise ToolFailure("mcp_request_failed") from error
+                raise ToolFailure("mcp_unauthorized" if denied.is_set() else "mcp_request_failed") from error
 
         for alias, uri in resources.items():
             ctx.add_tool(Tool(ToolSpec(alias, "Read selected resource", ()), source,
@@ -240,3 +269,53 @@ def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None,
                               partial(data, session.get_prompt, prompt), effect="read"))
 
     return Plugin(name, "1.0.0", setup)
+
+
+class RemoteReference:
+    """Fetch only an approved resource or prompt, never instructions from the request itself."""
+
+    name = "mcp-reference@1"
+
+    def __init__(self, url, *, key, kind, target, authorize, headers=None, timeout=15):
+        if kind not in ("resource","prompt") or not key or not target or not callable(authorize):
+            raise ValueError("Choose a fixed reference and an application authorizer")
+        self.kind, self.key, self.target = kind, key, target
+        self.authorize = authorize
+        self.plugin = http_plugin("context-remote", url, {}, headers=headers, timeout=timeout,
+                                  resources={"fetch":target} if kind=="resource" else None,
+                                  prompts={"fetch":target} if kind=="prompt" else None)
+
+    def __call__(self, context):
+        import hashlib
+        import json
+        from arcloom import Profile
+        from arcloom.contracts import Reply, Task, ToolCall
+        from arcloom_context import ContextItem
+
+        if not self.authorize(self.kind, self.target):
+            return ()
+        class Fetch:
+            name = "read-reference"
+            def step(self, run, stage):
+                entry = run.call_tool(ToolCall("fetch", {}))
+                if entry.failure:
+                    return Reply(entry.failure.code, "failed")
+                return Reply("received")
+
+        signal = current_control()
+        if signal:
+            signal.check()
+        fetch = Profile("remote-reference", strategy=Fetch(), plugins=(self.plugin,))
+        result = fetch.build().run(Task("reference", "read"))
+        if signal:
+            signal.check()
+        if result.status != "completed":
+            raise ValueError("MCP reference unavailable")
+        value = result.state.history[0].result
+        body = json.dumps(value, sort_keys=True, ensure_ascii=False)
+        meta = {"origin": self.target, "sha256":hashlib.sha256(body.encode()).hexdigest(),
+                "provider": self.kind, "version": self.plugin.version}
+        return (ContextItem(self.key, value, "external", metadata=meta),)
+
+    def revalidate(self, batch):
+        return not batch or self.authorize(self.kind, self.target) is True

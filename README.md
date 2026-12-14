@@ -2,7 +2,7 @@
 
 将本地 MCP stdio 服务发现的工具转换成 ArcLoom 工具，管理连接和错误转换。
 
-**Python 3.10+** · [版本 0.1.2](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
+**Python 3.10+** · [版本 0.1.3](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -13,7 +13,7 @@
 激活虚拟环境，在本仓库根目录执行。
 
 ```shell
-python -m pip install ../arcloom ../arcloom-single-tool ../arcloom-documents ../arcloom-jsonl ../arcloom-shipping ".[test]"
+python -m pip install ../arcloom ../arcloom-context ../arcloom-single-tool ../arcloom-documents ../arcloom-jsonl ../arcloom-shipping ".[test]"
 ```
 
 ## 快速开始
@@ -35,6 +35,14 @@ lookup query True
 ```
 
 ## 使用说明
+
+### 引用资源和模板
+
+安装同级 arcloom-context 后，RemoteReference 以固定的 kind、target、key 和应用 authorize 回调提取一个资源或提示模板，作为 external 数据交给 providers。它不把服务端模板放入系统指令。每次获取建立独立只读会话，额外的 MCP 请求应单独核算。模型接收前再核对授权。参见 [回环对照](examples/test_http.py)。
+
+### 身份过期与重连
+
+headers 可传无参函数，在每次新会话开始时取用有效凭据。请求被服务端拒绝时返回 mcp_unauthorized，关闭连接，不自动重放操作。重新授权后由调用者显式开始新任务。[HTTP 集成测试](examples/test_http.py) 在本机服务端轮换合成身份、检查旧请求未执行，并验证取消等待中的工具不会重复调用。真实 OAuth 授权与外部服务仍由应用集成。
 
 ### HTTP、资源和提示
 
