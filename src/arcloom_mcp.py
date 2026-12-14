@@ -11,6 +11,7 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
+from arcloom import current_control
 from arcloom.contracts import Argument, Tool, ToolFailure, ToolInvocation, ToolSpec
 from arcloom.plugins import Plugin, PluginContext
 
@@ -54,8 +55,11 @@ def invoke_remote(
     arguments: Mapping[str, object], invocation: ToolInvocation,
 ) -> Mapping[str, object]:
     try:
-        result = portal.call(session.call_tool, remote_name, dict(arguments))
+        result = _wait(portal, session.call_tool, remote_name, dict(arguments))
     except Exception as error:
+        from arcloom.control import RunStopped
+        if isinstance(error, RunStopped):
+            raise
         raise ToolFailure("mcp_request_failed") from error
     if result.isError:
         raise ToolFailure("mcp_tool_error")
@@ -108,3 +112,131 @@ def stdio_tools_plugin(
             raise ValueError(f"{name} did not expose requested tools: {sorted(remaining)}")
 
     return Plugin(name=name, version="1.0.0", setup=setup)
+
+
+def _wait(portal, method, *args):
+    from concurrent.futures import TimeoutError as Pending
+
+    signal = current_control()
+    if signal:
+        signal.check()
+    job = portal.start_task_soon(method, *args)
+    try:
+        while not job.done():
+            try:
+                return job.result(0.05)
+            except Pending:
+                if signal:
+                    signal.check()
+        return job.result()
+    finally:
+        if not job.done():
+            job.cancel()
+
+
+@asynccontextmanager
+async def open_http(url, headers, timeout):
+    import httpx
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=False,
+                                 trust_env=False) as client:
+        async with streamable_http_client(url, http_client=client) as (reader, writer, _):
+            async with ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=timeout)) as session:
+                yield session
+
+
+def _validator(schema):
+    from jsonschema import Draft202012Validator
+
+    def local(value):
+        if isinstance(value, list):
+            for item in value:
+                local(item)
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ("$ref", "$dynamicRef") and not str(item).startswith("#"):
+                    raise ValueError("Only local references are supported")
+                local(item)
+
+    local(schema)
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema).is_valid
+
+
+def rich_tool(remote, alias, execute, version):
+    """Retain the complete remote schema for nested validation before dispatch."""
+    schema = remote.inputSchema
+    kinds = {**PRIMITIVES, "object": dict, "array": list}
+    args = []
+    for key, spec in schema.get("properties", {}).items():
+        kind = spec.get("type")
+        if kind not in kinds:
+            raise ValueError(f"Unsupported top-level argument type for {alias}.{key}")
+        args.append(Argument(key, kinds[kind], spec.get("description", ""), key in schema.get("required", ())))
+    return Tool(ToolSpec(alias, remote.description or "", tuple(args)), version, execute,
+                validate_input=_validator(schema),
+                validate_output=_validator(remote.outputSchema) if remote.outputSchema else None)
+
+
+def http_plugin(name, url, tools, *, headers=None, resources=None, prompts=None, timeout=15):
+    """Bind a trusted endpoint. Resources and prompts are explicit, read-only data tools."""
+    from urllib.parse import urlsplit
+    from pydantic import AnyUrl
+
+    endpoint = urlsplit(url)
+    if (not endpoint.hostname or endpoint.username is not None or endpoint.password is not None
+            or endpoint.fragment or endpoint.query or timeout <= 0 or
+            (endpoint.scheme != "https" and not (endpoint.scheme == "http"
+             and endpoint.hostname in ("127.0.0.1", "localhost", "::1")))):
+        raise ValueError("Use HTTPS or an explicit local test endpoint")
+    tools, resources, prompts = dict(tools), dict(resources or {}), dict(prompts or {})
+    names = [*tools.values(), *resources, *prompts]
+    if not names or len(names) != len(set(names)):
+        raise ValueError("Aliases must be unique")
+
+    def setup(ctx):
+        stack = ExitStack()
+        ctx.on_close(stack.close)
+        portal = stack.enter_context(start_blocking_portal())
+        auth = headers() if callable(headers) else headers
+        session = stack.enter_context(portal.wrap_async_context_manager(open_http(url, auth, timeout)))
+        server = _wait(portal, session.initialize)
+        if server.protocolVersion != PROTOCOL_VERSION:
+            raise ValueError("Incompatible MCP version")
+        source = f"{server.serverInfo.name}@{server.serverInfo.version}"
+        pending = set(tools)
+        cursor, seen = None, set()
+        while pending:
+            page = _wait(portal, session.list_tools, cursor)
+            for remote in page.tools:
+                if remote.name in pending:
+                    execute = partial(invoke_remote, portal, session, remote.name)
+                    ctx.add_tool(rich_tool(remote, tools[remote.name], execute, source + "/" + remote.name))
+                    pending.remove(remote.name)
+            cursor = page.nextCursor
+            if not cursor:
+                break
+            if cursor in seen:
+                raise ValueError("Repeated discovery cursor")
+            seen.add(cursor)
+        if pending:
+            raise ValueError(f"Missing tools: {sorted(pending)}")
+
+        def data(method, value, arguments, invocation):
+            from arcloom.control import RunStopped
+            try:
+                return _wait(portal, method, value).model_dump(mode="json", by_alias=True)
+            except RunStopped:
+                raise
+            except Exception as error:
+                raise ToolFailure("mcp_request_failed") from error
+
+        for alias, uri in resources.items():
+            ctx.add_tool(Tool(ToolSpec(alias, "Read selected resource", ()), source,
+                              partial(data, session.read_resource, AnyUrl(uri)), effect="read"))
+        for alias, prompt in prompts.items():
+            ctx.add_tool(Tool(ToolSpec(alias, "Read selected prompt as data", ()), source,
+                              partial(data, session.get_prompt, prompt), effect="read"))
+
+    return Plugin(name, "1.0.0", setup)

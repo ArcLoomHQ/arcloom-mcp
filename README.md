@@ -2,7 +2,7 @@
 
 将本地 MCP stdio 服务发现的工具转换成 ArcLoom 工具，管理连接和错误转换。
 
-**Python 3.10+** · [版本 0.1.0](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
+**Python 3.10+** · [版本 0.1.1](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -35,6 +35,10 @@ lookup query True
 ```
 
 ## 使用说明
+
+### HTTP、资源和提示
+
+`http_plugin("docs", "https://example.org/mcp", {"search":"lookup"}, resources={"manual":"docs://help/index"}, prompts={"guide":"guide"})` 按运行建立连接。鉴权信息通过 headers 回调由应用注入，仅对显式配置的服务发送。非加密远程地址被拒绝，回环地址可用于本地测试。只选择声明的工具和固定资源，提示模板按数据返回。HTTP 工具按完整 JSON Schema 校验嵌套参数和结构化输出，顶层类型仍需宿主可表示。stdio 默认沿用严格的平面契约。连接失败不会自动重发写入。`examples/test_http.py` 以本机回环服务验证真实 HTTP 会话，不代表公网服务和 OAuth 流程已经验收。
 
 `stdio_tools_plugin` 将指定的 MCP stdio 工具注册到 ArcLoom。使用协议 `2025-11-25`，支持平面参数、分页发现和结构化响应。协议错误映射为 `mcp_request_failed`，远端工具失败映射为 `mcp_tool_error`。装配失败和运行结束时关闭连接。示例和测试使用真实子进程。
 
